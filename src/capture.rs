@@ -56,8 +56,6 @@ pub struct OcrBox {
 
 struct LastFrame {
     output_name: String,
-    origin: [i32; 2],
-    scale: f64,
     rgb: RgbImage,
 }
 
@@ -132,79 +130,74 @@ impl CaptureEngine {
 
         // Diff mode: compare against cached frame in RAM to avoid sending redundant images.
         let mut guard = self.last.lock().unwrap();
-        if diff_only {
-            if let Some(prev) = guard.as_ref() {
-                if prev.output_name == mon.name
-                    && prev.rgb.width() == full_w
-                    && prev.rgb.height() == full_h
-                {
-                    let (changed_px, rect) = diff_frames(&prev.rgb, &rgb);
-                    let total_px = (full_w as usize * full_h as usize).max(1);
-                    let pct = (changed_px as f64 / total_px as f64) * 100.0;
+        if diff_only
+            && let Some(prev) = guard.as_ref()
+            && prev.output_name == mon.name
+            && prev.rgb.width() == full_w
+            && prev.rgb.height() == full_h
+        {
+            let (changed_px, rect) = diff_frames(&prev.rgb, &rgb);
+            let total_px = (full_w as usize * full_h as usize).max(1);
+            let pct = (changed_px as f64 / total_px as f64) * 100.0;
 
-                    if changed_px < 16 {
-                        return Ok(CaptureOutput {
-                            changed: false,
-                            meta: CaptureMeta {
-                                origin: [mon.x, mon.y],
-                                logical_size: [
-                                    (full_w as f64 / mon_scale).round() as u32,
-                                    (full_h as f64 / mon_scale).round() as u32,
-                                ],
-                                image_size: [0, 0],
-                                scale: mon_scale,
-                                bytes: 0,
-                                mode: "unchanged".to_string(),
-                                changed_pct: Some(0.0),
-                            },
-                            jpeg_base64: None,
-                        });
-                    }
+            if changed_px < 16 {
+                return Ok(CaptureOutput {
+                    changed: false,
+                    meta: CaptureMeta {
+                        origin: [mon.x, mon.y],
+                        logical_size: [
+                            (full_w as f64 / mon_scale).round() as u32,
+                            (full_h as f64 / mon_scale).round() as u32,
+                        ],
+                        image_size: [0, 0],
+                        scale: mon_scale,
+                        bytes: 0,
+                        mode: "unchanged".to_string(),
+                        changed_pct: Some(0.0),
+                    },
+                    jpeg_base64: None,
+                });
+            }
 
-                    if let Some((min_x, min_y, max_x, max_y)) = rect {
-                        let pad = 16u32;
-                        let x0 = min_x.saturating_sub(pad);
-                        let y0 = min_y.saturating_sub(pad);
-                        let x1 = (max_x + pad).min(full_w - 1);
-                        let y1 = (max_y + pad).min(full_h - 1);
-                        let cw = x1 - x0 + 1;
-                        let ch = y1 - y0 + 1;
-                        let rect_area = cw as usize * ch as usize;
+            if let Some((min_x, min_y, max_x, max_y)) = rect {
+                let pad = 16u32;
+                let x0 = min_x.saturating_sub(pad);
+                let y0 = min_y.saturating_sub(pad);
+                let x1 = (max_x + pad).min(full_w - 1);
+                let y1 = (max_y + pad).min(full_h - 1);
+                let cw = x1 - x0 + 1;
+                let ch = y1 - y0 + 1;
+                let rect_area = cw as usize * ch as usize;
 
-                        // Update cached frame before returning.
-                        *guard = Some(LastFrame {
-                            output_name: mon.name.clone(),
-                            origin: [mon.x, mon.y],
-                            scale: mon_scale,
-                            rgb: rgb.clone(),
-                        });
+                // Update cached frame before returning.
+                *guard = Some(LastFrame {
+                    output_name: mon.name.clone(),
+                    rgb: rgb.clone(),
+                });
 
-                        if (rect_area as f64) < (total_px as f64 * 0.45) {
-                            let cropped =
-                                image::imageops::crop_imm(&rgb, x0, y0, cw, ch).to_image();
-                            let (encoded, iw, ih, scale) =
-                                encode_jpeg(&cropped, quality, max_width, mon_scale)?;
-                            return Ok(CaptureOutput {
-                                changed: true,
-                                meta: CaptureMeta {
-                                    origin: [
-                                        mon.x + (x0 as f64 / mon_scale).round() as i32,
-                                        mon.y + (y0 as f64 / mon_scale).round() as i32,
-                                    ],
-                                    logical_size: [
-                                        (cw as f64 / mon_scale).round() as u32,
-                                        (ch as f64 / mon_scale).round() as u32,
-                                    ],
-                                    image_size: [iw, ih],
-                                    scale,
-                                    bytes: encoded.len(),
-                                    mode: "diff".to_string(),
-                                    changed_pct: Some((pct * 100.0).round() / 100.0),
-                                },
-                                jpeg_base64: Some(B64.encode(&encoded)),
-                            });
-                        }
-                    }
+                if (rect_area as f64) < (total_px as f64 * 0.45) {
+                    let cropped = image::imageops::crop_imm(&rgb, x0, y0, cw, ch).to_image();
+                    let (encoded, iw, ih, scale) =
+                        encode_jpeg(&cropped, quality, max_width, mon_scale)?;
+                    return Ok(CaptureOutput {
+                        changed: true,
+                        meta: CaptureMeta {
+                            origin: [
+                                mon.x + (x0 as f64 / mon_scale).round() as i32,
+                                mon.y + (y0 as f64 / mon_scale).round() as i32,
+                            ],
+                            logical_size: [
+                                (cw as f64 / mon_scale).round() as u32,
+                                (ch as f64 / mon_scale).round() as u32,
+                            ],
+                            image_size: [iw, ih],
+                            scale,
+                            bytes: encoded.len(),
+                            mode: "diff".to_string(),
+                            changed_pct: Some((pct * 100.0).round() / 100.0),
+                        },
+                        jpeg_base64: Some(B64.encode(&encoded)),
+                    });
                 }
             }
         }
@@ -212,8 +205,6 @@ impl CaptureEngine {
         let (encoded, iw, ih, scale) = encode_jpeg(&rgb, quality, max_width, mon_scale)?;
         *guard = Some(LastFrame {
             output_name: mon.name.clone(),
-            origin: [mon.x, mon.y],
-            scale: mon_scale,
             rgb,
         });
 
@@ -499,10 +490,10 @@ impl Dispatch<wl_output::WlOutput, ()> for CopyState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Name { name } = event {
-            if let Some(ent) = state.outputs.iter_mut().find(|o| o.output.id() == proxy.id()) {
-                ent.name = Some(name);
-            }
+        if let wl_output::Event::Name { name } = event
+            && let Some(ent) = state.outputs.iter_mut().find(|o| o.output.id() == proxy.id())
+        {
+            ent.name = Some(name);
         }
     }
 }
@@ -530,19 +521,17 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for CopyState {
     ) {
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
-                format,
+                format: WEnum::Value(fmt),
                 width,
                 height,
                 stride,
             } => {
-                if let WEnum::Value(fmt) = format {
-                    state.buffer_info = Some((fmt, width, height, stride));
-                }
+                state.buffer_info = Some((fmt, width, height, stride));
             }
-            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                if let WEnum::Value(f) = flags {
-                    state.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
-                }
+            zwlr_screencopy_frame_v1::Event::Flags {
+                flags: WEnum::Value(f),
+            } => {
+                state.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => state.ready = true,
             zwlr_screencopy_frame_v1::Event::Failed => state.failed = true,

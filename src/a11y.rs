@@ -60,11 +60,11 @@ impl A11yEngine {
 
         let mut matched_app: Option<(String, String)> = None;
         for (bus, path) in apps {
-            if let Ok(pid) = get_bus_pid(&conn, &bus).await {
-                if pid as i64 == win.pid {
-                    matched_app = Some((bus, path));
-                    break;
-                }
+            if let Ok(pid) = get_bus_pid(&conn, &bus).await
+                && pid as i64 == win.pid
+            {
+                matched_app = Some((bus, path));
+                break;
             }
         }
 
@@ -125,11 +125,11 @@ impl A11yEngine {
                 });
             }
 
-            if depth < 9 {
-                if let Ok(children) = get_children(&conn, &bus, &path).await {
-                    for (cbus, cpath) in children.into_iter().take(64) {
-                        queue.push_back((cbus, cpath, depth + 1));
-                    }
+            if depth < 9
+                && let Ok(children) = get_children(&conn, &bus, &path).await
+            {
+                for (cbus, cpath) in children.into_iter().take(64) {
+                    queue.push_back((cbus, cpath, depth + 1));
                 }
             }
         }

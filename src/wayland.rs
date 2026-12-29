@@ -196,15 +196,16 @@ impl WaylandInput {
                 + t * t * t * target_y;
 
             // Check every 6 steps whether the human grabbed the mouse.
-            if i > 2 && i % 6 == 0 {
-                if let Ok([ax, ay]) = hypr::cursor_pos().await {
-                    let drift = (ax as f64 - last_sent.0).hypot(ay as f64 - last_sent.1);
-                    if drift > 35.0 {
-                        return Err(anyhow!(
-                            "human takeover detected: cursor moved away by {:.0}px; aborting",
-                            drift
-                        ));
-                    }
+            if i > 2
+                && i % 6 == 0
+                && let Ok([ax, ay]) = hypr::cursor_pos().await
+            {
+                let drift = (ax as f64 - last_sent.0).hypot(ay as f64 - last_sent.1);
+                if drift > 35.0 {
+                    return Err(anyhow!(
+                        "human takeover detected: cursor moved away by {:.0}px; aborting",
+                        drift
+                    ));
                 }
             }
 
