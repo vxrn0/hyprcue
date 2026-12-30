@@ -1,10 +1,12 @@
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use memmap2::MmapMut;
+use serde_json::Value;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
@@ -200,6 +202,9 @@ struct LiveSurface {
     last_activity: Instant,
     click_started: Option<Instant>,
     click_rgb: [u8; 3],
+    theme_primary: [u8; 3],
+    theme_secondary: [u8; 3],
+    theme_loaded_at: Instant,
 }
 
 impl LiveSurface {
@@ -261,6 +266,14 @@ impl LiveSurface {
         let offset = idx * buf_bytes;
         let pixels = &mut self.mmap[offset..offset + buf_bytes];
 
+        // Refresh matugen palette lazily every 2s so wallpaper changes apply live.
+        if now.duration_since(self.theme_loaded_at) > Duration::from_secs(2) {
+            let (p, s) = load_matugen_colors();
+            self.theme_primary = p;
+            self.theme_secondary = s;
+            self.theme_loaded_at = now;
+        }
+
         render_agent_cursor(
             pixels,
             BOX_SIZE,
@@ -271,6 +284,8 @@ impl LiveSurface {
             fade_alpha,
             click_t,
             self.click_rgb,
+            self.theme_primary,
+            self.theme_secondary,
         );
 
         self.surface.attach(Some(&self.buffers[idx]), 0, 0);
@@ -388,6 +403,8 @@ impl CursorWorker {
             (),
         );
 
+        let (theme_primary, theme_secondary) = load_matugen_colors();
+        let now = Instant::now();
         Some(LiveSurface {
             surface,
             layer_surface,
@@ -399,9 +416,12 @@ impl CursorWorker {
             pos_x: x,
             pos_y: y,
             vel_x: 0.0,
-            last_activity: Instant::now(),
+            last_activity: now,
             click_started: None,
-            click_rgb: [96, 175, 255],
+            click_rgb: theme_primary,
+            theme_primary,
+            theme_secondary,
+            theme_loaded_at: now,
         })
     }
 
@@ -432,19 +452,27 @@ impl CursorWorker {
                 mon_h,
                 button,
             } => {
+                let (p, s) = load_matugen_colors();
                 let rgb = match button {
-                    MouseButton::Left => [96, 175, 255],
-                    MouseButton::Right => [255, 176, 72],
-                    MouseButton::Middle => [160, 220, 120],
+                    MouseButton::Left => p,
+                    MouseButton::Right => s,
+                    MouseButton::Middle => [
+                        ((p[0] as u16 + s[0] as u16) / 2) as u8,
+                        ((p[1] as u16 + s[1] as u16) / 2) as u8,
+                        ((p[2] as u16 + s[2] as u16) / 2) as u8,
+                    ],
                 };
                 if live.is_none() {
                     *live = self.spawn(x, y, mon_x, mon_y, mon_w, mon_h);
                 }
-                if let Some(s) = live.as_mut() {
-                    s.reposition(x, y, mon_x, mon_y, mon_w, mon_h);
-                    s.last_activity = now;
-                    s.click_started = Some(now);
-                    s.click_rgb = rgb;
+                if let Some(s_live) = live.as_mut() {
+                    s_live.reposition(x, y, mon_x, mon_y, mon_w, mon_h);
+                    s_live.last_activity = now;
+                    s_live.click_started = Some(now);
+                    s_live.click_rgb = rgb;
+                    s_live.theme_primary = p;
+                    s_live.theme_secondary = s;
+                    s_live.theme_loaded_at = now;
                 }
             }
         }
@@ -500,6 +528,41 @@ fn create_shm_file(size: usize) -> Option<(File, MmapMut)> {
     Some((file, mmap))
 }
 
+fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn load_matugen_colors() -> ([u8; 3], [u8; 3]) {
+    let fallback = ([186, 207, 131], [160, 208, 199]);
+    let Some(home) = std::env::var_os("HOME") else {
+        return fallback;
+    };
+    let path = PathBuf::from(home).join(".local/state/quickshell/user/generated/colors.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return fallback;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return fallback;
+    };
+    let primary = v["primary"]
+        .as_str()
+        .and_then(parse_hex_rgb)
+        .unwrap_or(fallback.0);
+    let tertiary = v["tertiary"]
+        .as_str()
+        .and_then(parse_hex_rgb)
+        .or_else(|| v["secondary"].as_str().and_then(parse_hex_rgb))
+        .unwrap_or(fallback.1);
+    (primary, tertiary)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_agent_cursor(
     buf: &mut [u8],
@@ -511,26 +574,28 @@ fn render_agent_cursor(
     alpha: f32,
     click_t: Option<f32>,
     click_rgb: [u8; 3],
+    theme_primary: [u8; 3],
+    theme_secondary: [u8; 3],
 ) {
     buf.fill(0);
 
-    // Optional soft ring around agent cursor tip during its click animation.
+    // Subtle matugen click pulse ring around agent cursor tip.
     let (ring_radius, ring_half, ring_alpha_max) = if let Some(ct) = click_t {
         let ease = 1.0 - (1.0 - ct).powi(3);
-        let r = 5.0 + ease * 24.0;
-        let hs = 1.3 - 0.45 * ct;
-        let a = (ct / 0.10).min(1.0) * (1.0 - ct).powf(1.5) * 0.85 * alpha;
+        let r = 5.0 + ease * 25.0;
+        let hs = 1.4 - 0.5 * ct;
+        let a = (ct / 0.10).min(1.0) * (1.0 - ct).powf(1.45) * 0.88 * alpha;
         (r, hs, a)
     } else {
         (0.0, 0.0, 0.0)
     };
 
-    // Modern rounded Figma/macOS-style pointer with tip near (0, 0).
-    let p0 = (0.8_f32, 0.8_f32);
-    let p1 = (0.8_f32, 20.5_f32);
-    let p2 = (6.4_f32, 15.8_f32);
-    let p3 = (13.4_f32, 15.4_f32);
-    let corner_r = 1.45_f32;
+    // Bibata-Modern-Classic size-24 inspired rounded silhouette with tip near (0, 0).
+    let p0 = (1.6_f32, 1.6_f32);
+    let p1 = (1.6_f32, 20.6_f32);
+    let p2 = (6.8_f32, 15.8_f32);
+    let p3 = (14.4_f32, 15.2_f32);
+    let corner_r = 2.0_f32;
 
     let (sin_a, cos_a) = (-angle).sin_cos();
     let inv_scale = 1.0 / scale.max(0.2);
@@ -539,10 +604,17 @@ fn render_agent_cursor(
     let cg = click_rgb[1] as f32;
     let cb = click_rgb[2] as f32;
 
-    // Dark obsidian fill + crisp thin white border (macOS / Skydive aesthetic)
-    let fill_r = 18.0_f32;
-    let fill_g = 20.0_f32;
-    let fill_b = 24.0_f32;
+    let pr = theme_primary[0] as f32;
+    let pg = theme_primary[1] as f32;
+    let pb = theme_primary[2] as f32;
+    let sr = theme_secondary[0] as f32;
+    let sg = theme_secondary[1] as f32;
+    let sb = theme_secondary[2] as f32;
+
+    // Deep Bibata-style black fill
+    let fill_r = 12.0_f32;
+    let fill_g = 12.0_f32;
+    let fill_b = 14.0_f32;
 
     for y in 0..size {
         let dy = y as f32 + 0.5 - cy;
@@ -554,12 +626,12 @@ fn render_agent_cursor(
             let mut out_b = 0.0_f32;
             let mut out_a = 0.0_f32;
 
-            // Subtle click pulse ring at tip
+            // Expanding matugen click ring
             if ring_alpha_max > 0.002 {
                 let dist = (dx * dx + dy * dy).sqrt();
                 let ring_dist = (dist - ring_radius).abs();
                 let cov = ((ring_half + 0.45 - ring_dist) / 1.2).clamp(0.0, 1.0);
-                let a = cov * ring_alpha_max * 0.72;
+                let a = cov * ring_alpha_max * 0.78;
                 if a > 0.001 {
                     out_r = cr * a;
                     out_g = cg * a;
@@ -568,29 +640,38 @@ fn render_agent_cursor(
                 }
             }
 
-            // Modern rounded agent cursor with soft diffused shadow
-            if dx.abs() < 34.0 && dy.abs() < 34.0 {
-                // Diffused drop shadow
-                let sdx = dx - 0.8;
-                let sdy = dy - 2.4;
-                let slx = (sdx * cos_a - sdy * sin_a) * inv_scale;
-                let sly = (sdx * sin_a + sdy * cos_a) * inv_scale;
-                let ssd = arrow_sdf(slx, sly, p0, p1, p2, p3) - corner_r;
-                let shadow_a = ((4.2 - ssd) / 6.2).clamp(0.0, 1.0).powi(2) * 0.42 * alpha;
-                if shadow_a > 0.001 {
-                    let inv = 1.0 - shadow_a;
-                    out_r *= inv;
-                    out_g *= inv;
-                    out_b *= inv;
-                    out_a = shadow_a + out_a * inv;
-                }
-
+            // Bibata-Modern-Classic body + crisp white rim + soft matugen gradient glow
+            if dx.abs() < 36.0 && dy.abs() < 36.0 {
                 let lx = (dx * cos_a - dy * sin_a) * inv_scale;
                 let ly = (dx * sin_a + dy * cos_a) * inv_scale;
                 let sd = arrow_sdf(lx, ly, p0, p1, p2, p3) - corner_r;
 
-                // Crisp 1.15px pure white border
-                let border_a = ((1.15 - sd) / 0.85).clamp(0.0, 1.0) * alpha;
+                // Soft outer matugen gradient aura (primary -> tertiary diagonally)
+                let glow_t = ((lx + ly) / 28.0).clamp(0.0, 1.0);
+                let gr = pr * (1.0 - glow_t) + sr * glow_t;
+                let gg = pg * (1.0 - glow_t) + sg * glow_t;
+                let gb = pb * (1.0 - glow_t) + sb * glow_t;
+                let glow_a = ((7.5 - sd) / 7.5).clamp(0.0, 1.0).powi(2) * 0.62 * alpha;
+                if glow_a > 0.001 {
+                    let inv = 1.0 - glow_a;
+                    out_r = gr * glow_a + out_r * inv;
+                    out_g = gg * glow_a + out_g * inv;
+                    out_b = gb * glow_a + out_b * inv;
+                    out_a = glow_a + out_a * inv;
+                }
+
+                // Thin crisp matugen accent ring right outside the white border
+                let rim_a = ((2.25 - sd) / 0.8).clamp(0.0, 1.0) * 0.92 * alpha;
+                if rim_a > 0.001 {
+                    let inv = 1.0 - rim_a;
+                    out_r = gr * rim_a + out_r * inv;
+                    out_g = gg * rim_a + out_g * inv;
+                    out_b = gb * rim_a + out_b * inv;
+                    out_a = rim_a + out_a * inv;
+                }
+
+                // Classic Bibata crisp white border
+                let border_a = ((1.25 - sd) / 0.8).clamp(0.0, 1.0) * alpha;
                 if border_a > 0.001 {
                     let inv = 1.0 - border_a;
                     out_r = 255.0 * border_a + out_r * inv;
@@ -599,8 +680,8 @@ fn render_agent_cursor(
                     out_a = border_a + out_a * inv;
                 }
 
-                // Sleek dark obsidian fill
-                let fill_a = ((0.05 - sd) / 0.85).clamp(0.0, 1.0) * alpha;
+                // Classic Bibata black fill
+                let fill_a = ((0.0 - sd) / 0.8).clamp(0.0, 1.0) * alpha;
                 if fill_a > 0.001 {
                     let inv = 1.0 - fill_a;
                     out_r = fill_r * fill_a + out_r * inv;
