@@ -525,11 +525,12 @@ fn render_agent_cursor(
         (0.0, 0.0, 0.0)
     };
 
-    // Classic sharp pointer polygon with tip anchored at (0, 0).
-    let p0 = (0.0_f32, 0.0_f32);
-    let p1 = (0.0_f32, 23.0_f32);
-    let p2 = (6.2_f32, 17.6_f32);
-    let p3 = (15.8_f32, 17.6_f32);
+    // Modern rounded Figma/macOS-style pointer with tip near (0, 0).
+    let p0 = (0.8_f32, 0.8_f32);
+    let p1 = (0.8_f32, 20.5_f32);
+    let p2 = (6.4_f32, 15.8_f32);
+    let p3 = (13.4_f32, 15.4_f32);
+    let corner_r = 1.45_f32;
 
     let (sin_a, cos_a) = (-angle).sin_cos();
     let inv_scale = 1.0 / scale.max(0.2);
@@ -538,10 +539,10 @@ fn render_agent_cursor(
     let cg = click_rgb[1] as f32;
     let cb = click_rgb[2] as f32;
 
-    // Distinct agent cursor tint (subtle cyan/violet accent outline)
-    let border_r = 38.0_f32;
-    let border_g = 110.0_f32;
-    let border_b = 255.0_f32;
+    // Dark obsidian fill + crisp thin white border (macOS / Skydive aesthetic)
+    let fill_r = 18.0_f32;
+    let fill_g = 20.0_f32;
+    let fill_b = 24.0_f32;
 
     for y in 0..size {
         let dy = y as f32 + 0.5 - cy;
@@ -553,12 +554,12 @@ fn render_agent_cursor(
             let mut out_b = 0.0_f32;
             let mut out_a = 0.0_f32;
 
-            // Click pulse ring on agent cursor
+            // Subtle click pulse ring at tip
             if ring_alpha_max > 0.002 {
                 let dist = (dx * dx + dy * dy).sqrt();
                 let ring_dist = (dist - ring_radius).abs();
-                let cov = ((ring_half + 0.7 - ring_dist) / 1.1).clamp(0.0, 1.0);
-                let a = cov * ring_alpha_max;
+                let cov = ((ring_half + 0.45 - ring_dist) / 1.2).clamp(0.0, 1.0);
+                let a = cov * ring_alpha_max * 0.72;
                 if a > 0.001 {
                     out_r = cr * a;
                     out_g = cg * a;
@@ -567,15 +568,15 @@ fn render_agent_cursor(
                 }
             }
 
-            // Agent cursor arrow with inverse rotation & scale around tip (0,0)
+            // Modern rounded agent cursor with soft diffused shadow
             if dx.abs() < 34.0 && dy.abs() < 34.0 {
-                // Soft drop shadow offset
-                let sdx = dx - 1.5;
-                let sdy = dy - 2.2;
+                // Diffused drop shadow
+                let sdx = dx - 0.8;
+                let sdy = dy - 2.4;
                 let slx = (sdx * cos_a - sdy * sin_a) * inv_scale;
                 let sly = (sdx * sin_a + sdy * cos_a) * inv_scale;
-                let ssd = arrow_sdf(slx, sly, p0, p1, p2, p3);
-                let shadow_a = ((2.4 - ssd) / 2.8).clamp(0.0, 1.0) * 0.34 * alpha;
+                let ssd = arrow_sdf(slx, sly, p0, p1, p2, p3) - corner_r;
+                let shadow_a = ((4.2 - ssd) / 6.2).clamp(0.0, 1.0).powi(2) * 0.42 * alpha;
                 if shadow_a > 0.001 {
                     let inv = 1.0 - shadow_a;
                     out_r *= inv;
@@ -586,25 +587,25 @@ fn render_agent_cursor(
 
                 let lx = (dx * cos_a - dy * sin_a) * inv_scale;
                 let ly = (dx * sin_a + dy * cos_a) * inv_scale;
-                let sd = arrow_sdf(lx, ly, p0, p1, p2, p3);
+                let sd = arrow_sdf(lx, ly, p0, p1, p2, p3) - corner_r;
 
-                // Colored agent outline so it's unmistakably separate from the user's cursor
-                let outer_a = ((1.9 - sd) / 1.0).clamp(0.0, 1.0) * alpha;
-                if outer_a > 0.001 {
-                    let inv = 1.0 - outer_a;
-                    out_r = border_r * outer_a + out_r * inv;
-                    out_g = border_g * outer_a + out_g * inv;
-                    out_b = border_b * outer_a + out_b * inv;
-                    out_a = outer_a + out_a * inv;
+                // Crisp 1.15px pure white border
+                let border_a = ((1.15 - sd) / 0.85).clamp(0.0, 1.0) * alpha;
+                if border_a > 0.001 {
+                    let inv = 1.0 - border_a;
+                    out_r = 255.0 * border_a + out_r * inv;
+                    out_g = 255.0 * border_a + out_g * inv;
+                    out_b = 255.0 * border_a + out_b * inv;
+                    out_a = border_a + out_a * inv;
                 }
 
-                // Crisp white fill
-                let fill_a = ((0.2 - sd) / 0.9).clamp(0.0, 1.0) * alpha;
+                // Sleek dark obsidian fill
+                let fill_a = ((0.05 - sd) / 0.85).clamp(0.0, 1.0) * alpha;
                 if fill_a > 0.001 {
                     let inv = 1.0 - fill_a;
-                    out_r = 255.0 * fill_a + out_r * inv;
-                    out_g = 255.0 * fill_a + out_g * inv;
-                    out_b = 255.0 * fill_a + out_b * inv;
+                    out_r = fill_r * fill_a + out_r * inv;
+                    out_g = fill_g * fill_a + out_g * inv;
+                    out_b = fill_b * fill_a + out_b * inv;
                     out_a = fill_a + out_a * inv;
                 }
             }
