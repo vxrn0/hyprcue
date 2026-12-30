@@ -419,6 +419,17 @@ fn render_ripple_frame(
         0.0
     };
 
+    // Left-tilt click arrow: snaps -28 deg CCW on press, springs back to 0 deg.
+    let angle = -0.49_f32 * (1.0 - t).powi(2) * (t * 4.2).clamp(0.85, 1.0);
+    let (sin_a, cos_a) = (-angle).sin_cos(); // inverse rotation maps screen -> arrow-local
+    let arrow_alpha = (t / 0.08).min(1.0) * (1.0 - t).powf(1.25) * 0.96;
+
+    // Classic pointer triangle in local coords with tip at (0, 0).
+    let p0 = (0.0_f32, 0.0_f32);
+    let p1 = (0.0_f32, 18.0_f32);
+    let p2 = (5.2_f32, 13.8_f32);
+    let p3 = (12.8_f32, 13.8_f32);
+
     let cr = rgb[0] as f32;
     let cg = rgb[1] as f32;
     let cb = rgb[2] as f32;
@@ -449,22 +460,87 @@ fn render_ripple_frame(
 
             // Composite: colored ring+dot over dark halo (premultiplied alpha)
             let fg_a = (ring_a + dot_a * (1.0 - ring_a)).clamp(0.0, 1.0);
-            let out_a = (fg_a + halo_a * (1.0 - fg_a)).clamp(0.0, 1.0);
+            let mut out_a = (fg_a + halo_a * (1.0 - fg_a)).clamp(0.0, 1.0);
+            let mut out_r = cr * fg_a;
+            let mut out_g = cg * fg_a;
+            let mut out_b = cb * fg_a;
+
+            // Left-tilting cursor arrow overlay (premultiplied white with dark outline)
+            if arrow_alpha > 0.01 && dx.abs() < 26.0 && dy.abs() < 26.0 {
+                let lx = dx * cos_a - dy * sin_a;
+                let ly = dx * sin_a + dy * cos_a;
+                let sd = arrow_sdf(lx, ly, p0, p1, p2, p3);
+                let fill_cov = ((0.4 - sd) / 1.0).clamp(0.0, 1.0);
+                let outline_cov = ((1.6 - sd) / 1.0).clamp(0.0, 1.0);
+                let outline_a = outline_cov * arrow_alpha * 0.85;
+                let fill_a = fill_cov * arrow_alpha;
+
+                // Blend dark outline over ripple, then white fill over outline
+                let inv_o = 1.0 - outline_a;
+                out_r *= inv_o;
+                out_g *= inv_o;
+                out_b *= inv_o;
+                out_a = outline_a + out_a * inv_o;
+
+                let inv_f = 1.0 - fill_a;
+                out_r = 255.0 * fill_a + out_r * inv_f;
+                out_g = 255.0 * fill_a + out_g * inv_f;
+                out_b = 255.0 * fill_a + out_b * inv_f;
+                out_a = fill_a + out_a * inv_f;
+            }
+
             if out_a <= 0.002 {
                 continue;
             }
 
-            let out_r = (cr * fg_a).round().clamp(0.0, 255.0) as u8;
-            let out_g = (cg * fg_a).round().clamp(0.0, 255.0) as u8;
-            let out_b = (cb * fg_a).round().clamp(0.0, 255.0) as u8;
-            let out_a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-
             let off = row_off + (x * 4) as usize;
             // Wayland ARGB8888 on little-endian is [B, G, R, A]
-            buf[off] = out_b;
-            buf[off + 1] = out_g;
-            buf[off + 2] = out_r;
-            buf[off + 3] = out_a_u8;
+            buf[off] = out_b.round().clamp(0.0, 255.0) as u8;
+            buf[off + 1] = out_g.round().clamp(0.0, 255.0) as u8;
+            buf[off + 2] = out_r.round().clamp(0.0, 255.0) as u8;
+            buf[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
+}
+
+fn seg_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let abx = b.0 - a.0;
+    let aby = b.1 - a.1;
+    let apx = px - a.0;
+    let apy = py - a.1;
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 0.0 {
+        ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = apx - abx * t;
+    let dy = apy - aby * t;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn point_in_tri(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    let cross = |u: (f32, f32), v: (f32, f32)| (u.0 - px) * (v.1 - py) - (u.1 - py) * (v.0 - px);
+    let d1 = cross(a, b);
+    let d2 = cross(b, c);
+    let d3 = cross(c, a);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+fn arrow_sdf(
+    px: f32,
+    py: f32,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+) -> f32 {
+    let d = seg_dist(px, py, p0, p1)
+        .min(seg_dist(px, py, p1, p2))
+        .min(seg_dist(px, py, p2, p3))
+        .min(seg_dist(px, py, p3, p0));
+    let inside = point_in_tri(px, py, p0, p1, p2) || point_in_tri(px, py, p0, p2, p3);
+    if inside { -d } else { d }
 }
