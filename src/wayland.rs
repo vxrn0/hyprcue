@@ -18,6 +18,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::hypr;
+use crate::overlay::ClickOverlay;
 
 // Linux evdev button codes
 const BTN_LEFT: u32 = 0x110;
@@ -88,6 +89,7 @@ struct InputRequest {
 #[derive(Clone)]
 pub struct WaylandInput {
     tx: mpsc::UnboundedSender<InputRequest>,
+    overlay: ClickOverlay,
 }
 
 impl WaylandInput {
@@ -118,7 +120,8 @@ impl WaylandInput {
         ready_rx
             .recv()
             .context("wayland input thread exited during init")??;
-        Ok(Self { tx })
+        let overlay = ClickOverlay::start();
+        Ok(Self { tx, overlay })
     }
 
     async fn send(&self, cmd: InputCmd) -> Result<()> {
@@ -251,12 +254,18 @@ impl WaylandInput {
         count: u8,
         smooth: bool,
     ) -> Result<()> {
-        if let (Some(tx), Some(ty)) = (x, y) {
+        let (rx, ry) = if let (Some(tx), Some(ty)) = (x, y) {
             self.move_to(tx, ty, smooth).await?;
             tokio::time::sleep(Duration::from_millis(12)).await;
-        }
+            (tx, ty)
+        } else {
+            let [cx, cy] = hypr::cursor_pos().await.unwrap_or([0, 0]);
+            (cx as f64, cy as f64)
+        };
+        let mon_bounds = monitor_bounds_at(rx, ry).await;
         let code = button.evdev();
         for i in 0..count.max(1) {
+            self.overlay.ripple(rx, ry, mon_bounds, button);
             self.send(InputCmd::Button {
                 button: code,
                 pressed: true,
@@ -285,6 +294,8 @@ impl WaylandInput {
     ) -> Result<()> {
         self.move_to(x1, y1, true).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
+        let start_mon = monitor_bounds_at(x1, y1).await;
+        self.overlay.ripple(x1, y1, start_mon, button);
         let code = button.evdev();
         self.send(InputCmd::Button {
             button: code,
@@ -294,6 +305,8 @@ impl WaylandInput {
         tokio::time::sleep(Duration::from_millis(45)).await;
         let move_res = self.move_to(x2, y2, true).await;
         tokio::time::sleep(Duration::from_millis(45)).await;
+        let end_mon = monitor_bounds_at(x2, y2).await;
+        self.overlay.ripple(x2, y2, end_mon, button);
         let up_res = self
             .send(InputCmd::Button {
                 button: code,
@@ -682,6 +695,23 @@ fn named_to_keysym(name: &str) -> String {
         }
         _ => name.to_string(),
     }
+}
+
+async fn monitor_bounds_at(x: f64, y: f64) -> Option<(i32, i32, i32, i32)> {
+    let snap = hypr::desktop_snapshot().await.ok()?;
+    let pick = snap
+        .monitors
+        .iter()
+        .find(|m| {
+            let lw = (m.width as f64 / m.scale.max(0.1)).round();
+            let lh = (m.height as f64 / m.scale.max(0.1)).round();
+            x >= m.x as f64 && x < m.x as f64 + lw && y >= m.y as f64 && y < m.y as f64 + lh
+        })
+        .or_else(|| snap.monitors.iter().find(|m| m.focused))
+        .or_else(|| snap.monitors.first())?;
+    let lw = (pick.width as f64 / pick.scale.max(0.1)).round() as i32;
+    let lh = (pick.height as f64 / pick.scale.max(0.1)).round() as i32;
+    Some((pick.x, pick.y, lw.max(1), lh.max(1)))
 }
 
 fn create_memfd(name: &str, data: &[u8]) -> Result<OwnedFd> {

@@ -4,6 +4,7 @@ mod daemon;
 mod engine;
 mod hypr;
 mod mcp;
+mod overlay;
 mod wayland;
 
 use anyhow::{Context, Result};
