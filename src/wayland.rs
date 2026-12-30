@@ -65,6 +65,7 @@ enum InputCmd {
         extent_h: u32,
     },
     Nudge,
+    ClickTiltLeft,
     Button {
         button: u32,
         pressed: bool,
@@ -277,6 +278,8 @@ impl WaylandInput {
                 pressed: false,
             })
             .await?;
+            // Quick left impulse triggers dynamic-cursors tilt while keeping exact click target.
+            let _ = self.send(InputCmd::ClickTiltLeft).await;
             if i + 1 < count {
                 tokio::time::sleep(Duration::from_millis(45)).await;
             }
@@ -517,6 +520,22 @@ impl WaylandWorker {
                 self.vp.motion(t + 1, -1.0, 0.0);
                 self.vp.frame();
                 self.conn.flush()?;
+                Ok(())
+            }
+            InputCmd::ClickTiltLeft => {
+                // Fast left flick (~1500 px/s) to tilt via dynamic-cursors, then gentle settle back.
+                for _ in 0..3 {
+                    self.vp.motion(self.ts(), -4.0, 0.0);
+                    self.vp.frame();
+                    self.conn.flush()?;
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                for _ in 0..8 {
+                    self.vp.motion(self.ts(), 1.5, 0.0);
+                    self.vp.frame();
+                    self.conn.flush()?;
+                    std::thread::sleep(Duration::from_millis(12));
+                }
                 Ok(())
             }
             InputCmd::Button { button, pressed } => {
