@@ -18,7 +18,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::hypr;
-use crate::overlay::ClickOverlay;
+use crate::overlay::AgentCursor;
 
 // Linux evdev button codes
 const BTN_LEFT: u32 = 0x110;
@@ -89,7 +89,8 @@ struct InputRequest {
 #[derive(Clone)]
 pub struct WaylandInput {
     tx: mpsc::UnboundedSender<InputRequest>,
-    overlay: ClickOverlay,
+    overlay: AgentCursor,
+    agent_pos: std::sync::Arc<std::sync::Mutex<Option<(f64, f64)>>>,
 }
 
 impl WaylandInput {
@@ -120,8 +121,12 @@ impl WaylandInput {
         ready_rx
             .recv()
             .context("wayland input thread exited during init")??;
-        let overlay = ClickOverlay::start();
-        Ok(Self { tx, overlay })
+        let overlay = AgentCursor::start();
+        Ok(Self {
+            tx,
+            overlay,
+            agent_pos: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        })
     }
 
     async fn send(&self, cmd: InputCmd) -> Result<()> {
@@ -135,39 +140,33 @@ impl WaylandInput {
         reply_rx.await.context("wayland input reply dropped")?
     }
 
-    /// Move the cursor smoothly along a natural cubic Bezier curve with ease-in-out timing.
-    /// Aborts immediately if the user moves the physical mouse (human takeover).
+    /// Move the agent's own overlay cursor smoothly along a cubic Bezier curve with ease-in-out timing.
+    /// Leaves the user's real hardware cursor untouched so the agent has a separate visible cursor.
     pub async fn move_to(&self, target_x: f64, target_y: f64, smooth: bool) -> Result<()> {
-        let [start_x, start_y] = hypr::cursor_pos().await?;
-        let (x0, y0) = (start_x as f64, start_y as f64);
+        let (x0, y0) = {
+            let saved = *self.agent_pos.lock().unwrap();
+            match saved {
+                Some(p) => p,
+                None => {
+                    let [sx, sy] = hypr::cursor_pos().await.unwrap_or([target_x as i32, target_y as i32]);
+                    (sx as f64, sy as f64)
+                }
+            }
+        };
+        let mon_bounds = monitor_bounds_at(target_x, target_y).await;
         let dx = target_x - x0;
         let dy = target_y - y0;
         let dist = dx.hypot(dy);
 
-        // Single monitor at (0,0) can use pure Wayland absolute motion (0 IPC per frame).
-        let snap = hypr::desktop_snapshot().await?;
-        let single_extent = if snap.monitors.len() == 1
-            && snap.monitors[0].x == 0
-            && snap.monitors[0].y == 0
-            && snap.monitors[0].width > 0
-            && snap.monitors[0].height > 0
-        {
-            let m = &snap.monitors[0];
-            let lw = (m.width as f64 / m.scale).round() as u32;
-            let lh = (m.height as f64 / m.scale).round() as u32;
-            Some((lw.max(1), lh.max(1)))
-        } else {
-            None
-        };
-
         if !smooth || dist < 3.0 {
-            self.warp_point(target_x, target_y, single_extent).await?;
+            self.overlay.move_to(target_x, target_y, mon_bounds);
+            *self.agent_pos.lock().unwrap() = Some((target_x, target_y));
             return Ok(());
         }
 
-        // Fast, human-like duration: 65ms for short moves up to 240ms for cross-screen moves.
-        let duration_ms = (60.0 + dist * 0.12).clamp(65.0, 240.0);
-        let steps = ((duration_ms / 8.0).round() as usize).clamp(8, 36);
+        // Fast, human-like duration: 90ms for short moves up to 280ms for cross-screen moves.
+        let duration_ms = (80.0 + dist * 0.14).clamp(90.0, 280.0);
+        let steps = ((duration_ms / 10.0).round() as usize).clamp(10, 34);
         let step_dt = Duration::from_secs_f64(duration_ms / 1000.0 / steps as f64);
 
         // Slight perpendicular bow for a natural arc (capped at 28px).
@@ -179,10 +178,8 @@ impl WaylandInput {
         let cx2 = x0 + dx * 0.72 + nx * bow * 0.3;
         let cy2 = y0 + dy * 0.72 + ny * bow * 0.3;
 
-        let mut last_sent = (x0, y0);
         for i in 1..=steps {
             let t_lin = i as f64 / steps as f64;
-            // Cubic ease-in-out
             let t = if t_lin < 0.5 {
                 4.0 * t_lin * t_lin * t_lin
             } else {
@@ -198,23 +195,9 @@ impl WaylandInput {
                 + 3.0 * u * t * t * cy2
                 + t * t * t * target_y;
 
-            // Check every 6 steps whether the human grabbed the mouse.
-            if i > 2
-                && i % 6 == 0
-                && let Ok([ax, ay]) = hypr::cursor_pos().await
-            {
-                let drift = (ax as f64 - last_sent.0).hypot(ay as f64 - last_sent.1);
-                if drift > 35.0 {
-                    return Err(anyhow!(
-                        "human takeover detected: cursor moved away by {:.0}px; aborting",
-                        drift
-                    ));
-                }
-            }
-
             let step_start = Instant::now();
-            self.warp_point(px, py, single_extent).await?;
-            last_sent = (px, py);
+            self.overlay.move_to(px, py, mon_bounds);
+            *self.agent_pos.lock().unwrap() = Some((px, py));
 
             if i < steps {
                 let elapsed = step_start.elapsed();
@@ -226,15 +209,24 @@ impl WaylandInput {
         Ok(())
     }
 
-    async fn warp_point(&self, x: f64, y: f64, single_extent: Option<(u32, u32)>) -> Result<()> {
-        if let Some((w, h)) = single_extent {
-            let xi = (x.round() as i64).clamp(0, w as i64) as u32;
-            let yi = (y.round() as i64).clamp(0, h as i64) as u32;
+    async fn warp_real(&self, x: f64, y: f64) -> Result<()> {
+        let snap = hypr::desktop_snapshot().await?;
+        if snap.monitors.len() == 1
+            && snap.monitors[0].x == 0
+            && snap.monitors[0].y == 0
+            && snap.monitors[0].width > 0
+            && snap.monitors[0].height > 0
+        {
+            let m = &snap.monitors[0];
+            let lw = (m.width as f64 / m.scale).round().max(1.0) as u32;
+            let lh = (m.height as f64 / m.scale).round().max(1.0) as u32;
+            let xi = (x.round() as i64).clamp(0, lw as i64) as u32;
+            let yi = (y.round() as i64).clamp(0, lh as i64) as u32;
             self.send(InputCmd::MotionAbs {
                 x: xi,
                 y: yi,
-                extent_w: w,
-                extent_h: h,
+                extent_w: lw,
+                extent_h: lh,
             })
             .await
         } else {
@@ -254,24 +246,32 @@ impl WaylandInput {
         count: u8,
         smooth: bool,
     ) -> Result<()> {
+        let saved_human = hypr::cursor_pos().await.ok();
         let (rx, ry) = if let (Some(tx), Some(ty)) = (x, y) {
             self.move_to(tx, ty, smooth).await?;
-            tokio::time::sleep(Duration::from_millis(12)).await;
             (tx, ty)
+        } else if let Some(p) = *self.agent_pos.lock().unwrap() {
+            p
         } else {
-            let [cx, cy] = hypr::cursor_pos().await.unwrap_or([0, 0]);
+            let [cx, cy] = saved_human.unwrap_or([0, 0]);
             (cx as f64, cy as f64)
         };
         let mon_bounds = monitor_bounds_at(rx, ry).await;
         let code = button.evdev();
+
+        // Briefly place the real pointer to deliver the click, then restore it
+        // so the user's cursor stays separate from the agent's tilted overlay cursor.
+        self.warp_real(rx, ry).await?;
+        tokio::time::sleep(Duration::from_millis(8)).await;
+
         for i in 0..count.max(1) {
-            self.overlay.ripple(rx, ry, mon_bounds, button);
+            self.overlay.click(rx, ry, mon_bounds, button);
             self.send(InputCmd::Button {
                 button: code,
                 pressed: true,
             })
             .await?;
-            tokio::time::sleep(Duration::from_millis(18)).await;
+            tokio::time::sleep(Duration::from_millis(16)).await;
             self.send(InputCmd::Button {
                 button: code,
                 pressed: false,
@@ -279,6 +279,13 @@ impl WaylandInput {
             .await?;
             if i + 1 < count {
                 tokio::time::sleep(Duration::from_millis(45)).await;
+            }
+        }
+
+        if let Some([hx, hy]) = saved_human {
+            let dist = (hx as f64 - rx).hypot(hy as f64 - ry);
+            if dist > 6.0 {
+                let _ = self.warp_real(hx as f64, hy as f64).await;
             }
         }
         Ok(())
@@ -293,9 +300,10 @@ impl WaylandInput {
         button: MouseButton,
     ) -> Result<()> {
         self.move_to(x1, y1, true).await?;
+        self.warp_real(x1, y1).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
         let start_mon = monitor_bounds_at(x1, y1).await;
-        self.overlay.ripple(x1, y1, start_mon, button);
+        self.overlay.click(x1, y1, start_mon, button);
         let code = button.evdev();
         self.send(InputCmd::Button {
             button: code,
@@ -304,9 +312,10 @@ impl WaylandInput {
         .await?;
         tokio::time::sleep(Duration::from_millis(45)).await;
         let move_res = self.move_to(x2, y2, true).await;
+        let warp_res = self.warp_real(x2, y2).await;
         tokio::time::sleep(Duration::from_millis(45)).await;
         let end_mon = monitor_bounds_at(x2, y2).await;
-        self.overlay.ripple(x2, y2, end_mon, button);
+        self.overlay.click(x2, y2, end_mon, button);
         let up_res = self
             .send(InputCmd::Button {
                 button: code,
@@ -314,15 +323,29 @@ impl WaylandInput {
             })
             .await;
         move_res?;
+        warp_res?;
         up_res
     }
 
     pub async fn scroll(&self, x: Option<f64>, y: Option<f64>, dx: f64, dy: f64) -> Result<()> {
-        if let (Some(tx), Some(ty)) = (x, y) {
+        let saved_human = hypr::cursor_pos().await.ok();
+        let target = if let (Some(tx), Some(ty)) = (x, y) {
             self.move_to(tx, ty, true).await?;
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            Some((tx, ty))
+        } else {
+            *self.agent_pos.lock().unwrap()
+        };
+        if let Some((tx, ty)) = target {
+            self.warp_real(tx, ty).await?;
+            tokio::time::sleep(Duration::from_millis(8)).await;
         }
-        self.send(InputCmd::Scroll { dx, dy }).await
+        let res = self.send(InputCmd::Scroll { dx, dy }).await;
+        if let (Some((tx, ty)), Some([hx, hy])) = (target, saved_human)
+            && (hx as f64 - tx).hypot(hy as f64 - ty) > 6.0
+        {
+            let _ = self.warp_real(hx as f64, hy as f64).await;
+        }
+        res
     }
 
     pub async fn type_text(&self, text: &str) -> Result<()> {

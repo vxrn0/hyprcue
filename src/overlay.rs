@@ -16,33 +16,47 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 use crate::wayland::MouseButton;
 
-const BOX_SIZE: u32 = 88;
-const DURATION_MS: f32 = 280.0;
-const FRAME_MS: u64 = 16;
+const BOX_SIZE: u32 = 96;
+const TIP_X: f32 = 48.0;
+const TIP_Y: f32 = 48.0;
+const FRAME_MS: u64 = 12;
+const CLICK_ANIM_MS: f32 = 340.0;
+const IDLE_HOLD_MS: f32 = 1800.0;
+const IDLE_FADE_MS: f32 = 450.0;
 
 #[derive(Debug, Clone, Copy)]
-struct RippleRequest {
-    x: f64,
-    y: f64,
-    mon_x: i32,
-    mon_y: i32,
-    mon_w: i32,
-    mon_h: i32,
-    rgb: [u8; 3],
+enum OverlayCmd {
+    Move {
+        x: f64,
+        y: f64,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+    },
+    Click {
+        x: f64,
+        y: f64,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+        button: MouseButton,
+    },
 }
 
 #[derive(Clone)]
-pub struct ClickOverlay {
-    tx: Option<mpsc::Sender<RippleRequest>>,
+pub struct AgentCursor {
+    tx: Option<mpsc::Sender<OverlayCmd>>,
 }
 
-impl ClickOverlay {
+impl AgentCursor {
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<RippleRequest>();
+        let (tx, rx) = mpsc::channel::<OverlayCmd>();
         let spawned = std::thread::Builder::new()
-            .name("hyprcue-overlay".into())
+            .name("hyprcue-agent-cursor".into())
             .spawn(move || {
-                if let Ok(mut worker) = OverlayWorker::connect() {
+                if let Ok(mut worker) = CursorWorker::connect() {
                     worker.run(rx);
                 }
             });
@@ -52,7 +66,20 @@ impl ClickOverlay {
         }
     }
 
-    pub fn ripple(
+    pub fn move_to(&self, x: f64, y: f64, monitor_bounds: Option<(i32, i32, i32, i32)>) {
+        let Some(tx) = &self.tx else { return };
+        let (mon_x, mon_y, mon_w, mon_h) = monitor_bounds.unwrap_or((0, 0, 1920, 1080));
+        let _ = tx.send(OverlayCmd::Move {
+            x,
+            y,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+        });
+    }
+
+    pub fn click(
         &self,
         x: f64,
         y: f64,
@@ -60,32 +87,27 @@ impl ClickOverlay {
         button: MouseButton,
     ) {
         let Some(tx) = &self.tx else { return };
-        let (mon_x, mon_y, mon_w, mon_h) = monitor_bounds.unwrap_or((0, 0, 10000, 10000));
-        let rgb = match button {
-            MouseButton::Left => [96, 175, 255],
-            MouseButton::Right => [255, 176, 72],
-            MouseButton::Middle => [192, 132, 252],
-        };
-        let _ = tx.send(RippleRequest {
+        let (mon_x, mon_y, mon_w, mon_h) = monitor_bounds.unwrap_or((0, 0, 1920, 1080));
+        let _ = tx.send(OverlayCmd::Click {
             x,
             y,
             mon_x,
             mon_y,
             mon_w,
             mon_h,
-            rgb,
+            button,
         });
     }
 }
 
-struct OverlayState {
+struct CursorState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
     configured_serial: Option<u32>,
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for OverlayState {
+impl Dispatch<wl_registry::WlRegistry, ()> for CursorState {
     fn event(
         state: &mut Self,
         registry: &wl_registry::WlRegistry,
@@ -102,7 +124,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for OverlayState {
         {
             match interface.as_str() {
                 "wl_compositor" if state.compositor.is_none() => {
-                    state.compositor = Some(registry.bind(name, version.min(5), qh, ()));
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
                 "wl_shm" if state.shm.is_none() => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
@@ -117,9 +139,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for OverlayState {
 }
 
 macro_rules! noop_dispatch {
-    ($($ty:ty),* $(,)?) => {
+    ($($ty:ty),+ $(,)?) => {
         $(
-            impl Dispatch<$ty, ()> for OverlayState {
+            impl Dispatch<$ty, ()> for CursorState {
                 fn event(
                     _: &mut Self,
                     _: &$ty,
@@ -129,7 +151,7 @@ macro_rules! noop_dispatch {
                     _: &QueueHandle<Self>,
                 ) {}
             }
-        )*
+        )+
     };
 }
 
@@ -144,7 +166,7 @@ noop_dispatch!(
     ZwlrLayerShellV1,
 );
 
-impl Dispatch<ZwlrLayerSurfaceV1, ()> for OverlayState {
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for CursorState {
     fn event(
         state: &mut Self,
         surface: &ZwlrLayerSurfaceV1,
@@ -164,7 +186,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for OverlayState {
     }
 }
 
-struct ActiveRipple {
+struct LiveSurface {
     surface: wl_surface::WlSurface,
     layer_surface: ZwlrLayerSurfaceV1,
     pool: wl_shm_pool::WlShmPool,
@@ -172,14 +194,65 @@ struct ActiveRipple {
     mmap: MmapMut,
     _file: File,
     frame_idx: usize,
-    cx: f32,
-    cy: f32,
-    rgb: [u8; 3],
-    started: Instant,
+    pos_x: f64,
+    pos_y: f64,
+    vel_x: f32,
+    last_activity: Instant,
+    click_started: Option<Instant>,
+    click_rgb: [u8; 3],
 }
 
-impl ActiveRipple {
-    fn draw(&mut self, progress: f32) {
+impl LiveSurface {
+    fn reposition(&mut self, x: f64, y: f64, mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) {
+        let dt_dx = (x - self.pos_x) as f32;
+        // Blend horizontal velocity for subtle dynamic tilt during glides.
+        self.vel_x = (self.vel_x * 0.65 + dt_dx * 0.35).clamp(-35.0, 35.0);
+        self.pos_x = x;
+        self.pos_y = y;
+
+        let lx = (x - mon_x as f64) as f32;
+        let ly = (y - mon_y as f64) as f32;
+        let margin_left = (lx - TIP_X).round().clamp(-(BOX_SIZE as f32), mon_w as f32) as i32;
+        let margin_top = (ly - TIP_Y).round().clamp(-(BOX_SIZE as f32), mon_h as f32) as i32;
+        self.layer_surface.set_margin(margin_top, 0, 0, margin_left);
+    }
+
+    fn draw(&mut self, now: Instant) -> bool {
+        let idle_ms = now.duration_since(self.last_activity).as_secs_f32() * 1000.0;
+        let fade_alpha = if idle_ms <= IDLE_HOLD_MS {
+            1.0
+        } else {
+            (1.0 - (idle_ms - IDLE_HOLD_MS) / IDLE_FADE_MS).clamp(0.0, 1.0)
+        };
+        if fade_alpha <= 0.005 {
+            return false;
+        }
+
+        // Decay glide velocity gently toward 0.
+        self.vel_x *= 0.82;
+
+        // Click left-tilt (-34 deg CCW) + spring back to 0 deg + press scale dip.
+        let (click_angle, click_scale, click_t) = if let Some(cs) = self.click_started {
+            let ct = (now.duration_since(cs).as_secs_f32() * 1000.0) / CLICK_ANIM_MS;
+            if ct >= 1.0 {
+                self.click_started = None;
+                (0.0, 1.0, None)
+            } else {
+                // Fast snap left to -34 deg (-0.60 rad), damped spring return to 0 deg.
+                let snap = (ct / 0.10).min(1.0);
+                let decay = (1.0 - ct).powf(1.85);
+                let wobble = (ct * std::f32::consts::PI * 2.2).cos();
+                let ang = -0.60_f32 * snap * decay * (0.72 + 0.28 * wobble);
+                let scale = 1.0 - 0.16 * snap * (1.0 - ct).powi(2);
+                (ang, scale, Some(ct))
+            }
+        } else {
+            (0.0, 1.0, None)
+        };
+
+        let glide_angle = (self.vel_x * 0.011).clamp(-0.32, 0.32);
+        let total_angle = glide_angle + click_angle;
+
         let idx = self.frame_idx & 1;
         self.frame_idx = self.frame_idx.wrapping_add(1);
 
@@ -188,12 +261,23 @@ impl ActiveRipple {
         let offset = idx * buf_bytes;
         let pixels = &mut self.mmap[offset..offset + buf_bytes];
 
-        render_ripple_frame(pixels, BOX_SIZE, self.cx, self.cy, progress, self.rgb);
+        render_agent_cursor(
+            pixels,
+            BOX_SIZE,
+            TIP_X,
+            TIP_Y,
+            total_angle,
+            click_scale,
+            fade_alpha,
+            click_t,
+            self.click_rgb,
+        );
 
         self.surface.attach(Some(&self.buffers[idx]), 0, 0);
         self.surface
             .damage_buffer(0, 0, BOX_SIZE as i32, BOX_SIZE as i32);
         self.surface.commit();
+        true
     }
 
     fn destroy(self) {
@@ -205,23 +289,23 @@ impl ActiveRipple {
     }
 }
 
-struct OverlayWorker {
+struct CursorWorker {
     conn: Connection,
-    queue: wayland_client::EventQueue<OverlayState>,
-    qh: QueueHandle<OverlayState>,
-    state: OverlayState,
+    queue: wayland_client::EventQueue<CursorState>,
+    qh: QueueHandle<CursorState>,
+    state: CursorState,
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     layer_shell: ZwlrLayerShellV1,
 }
 
-impl OverlayWorker {
+impl CursorWorker {
     fn connect() -> Result<Self, ()> {
         let conn = Connection::connect_to_env().map_err(|_| ())?;
         let display = conn.display();
-        let mut queue = conn.new_event_queue::<OverlayState>();
+        let mut queue = conn.new_event_queue::<CursorState>();
         let qh = queue.handle();
-        let mut state = OverlayState {
+        let mut state = CursorState {
             compositor: None,
             shm: None,
             layer_shell: None,
@@ -245,17 +329,7 @@ impl OverlayWorker {
         })
     }
 
-    fn spawn_ripple(&mut self, req: RippleRequest) -> Option<ActiveRipple> {
-        let lx = (req.x - req.mon_x as f64) as f32;
-        let ly = (req.y - req.mon_y as f64) as f32;
-        let half = (BOX_SIZE as f32) * 0.5;
-        let max_left = (req.mon_w - BOX_SIZE as i32).max(0);
-        let max_top = (req.mon_h - BOX_SIZE as i32).max(0);
-        let margin_left = ((lx - half).round() as i32).clamp(0, max_left);
-        let margin_top = ((ly - half).round() as i32).clamp(0, max_top);
-        let cx = lx - margin_left as f32;
-        let cy = ly - margin_top as f32;
-
+    fn spawn(&mut self, x: f64, y: f64, mon_x: i32, mon_y: i32, mon_w: i32, mon_h: i32) -> Option<LiveSurface> {
         let surface = self.compositor.create_surface(&self.qh, ());
         let empty_region = self.compositor.create_region(&self.qh, ());
         surface.set_input_region(Some(&empty_region));
@@ -265,7 +339,7 @@ impl OverlayWorker {
             &surface,
             None,
             Layer::Overlay,
-            "hyprcue-ripple".into(),
+            "hyprcue-agent-cursor".into(),
             &self.qh,
             (),
         );
@@ -273,6 +347,11 @@ impl OverlayWorker {
         layer_surface.set_anchor(Anchor::Top | Anchor::Left);
         layer_surface.set_exclusive_zone(-1);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+
+        let lx = (x - mon_x as f64) as f32;
+        let ly = (y - mon_y as f64) as f32;
+        let margin_left = (lx - TIP_X).round().clamp(-(BOX_SIZE as f32), mon_w as f32) as i32;
+        let margin_top = (ly - TIP_Y).round().clamp(-(BOX_SIZE as f32), mon_h as f32) as i32;
         layer_surface.set_margin(margin_top, 0, 0, margin_left);
 
         self.state.configured_serial = None;
@@ -286,7 +365,6 @@ impl OverlayWorker {
         let stride = (BOX_SIZE * 4) as i32;
         let buf_size = (stride * BOX_SIZE as i32) as usize;
         let total_size = buf_size * 2;
-
         let (file, mmap) = create_shm_file(total_size)?;
         let pool = self
             .shm
@@ -310,7 +388,7 @@ impl OverlayWorker {
             (),
         );
 
-        Some(ActiveRipple {
+        Some(LiveSurface {
             surface,
             layer_surface,
             pool,
@@ -318,66 +396,98 @@ impl OverlayWorker {
             mmap,
             _file: file,
             frame_idx: 0,
-            cx,
-            cy,
-            rgb: req.rgb,
-            started: Instant::now(),
+            pos_x: x,
+            pos_y: y,
+            vel_x: 0.0,
+            last_activity: Instant::now(),
+            click_started: None,
+            click_rgb: [96, 175, 255],
         })
     }
 
-    fn run(&mut self, rx: mpsc::Receiver<RippleRequest>) {
-        let mut active: Vec<ActiveRipple> = Vec::new();
+    fn apply(&mut self, live: &mut Option<LiveSurface>, cmd: OverlayCmd) {
+        let now = Instant::now();
+        match cmd {
+            OverlayCmd::Move {
+                x,
+                y,
+                mon_x,
+                mon_y,
+                mon_w,
+                mon_h,
+            } => {
+                if let Some(s) = live.as_mut() {
+                    s.reposition(x, y, mon_x, mon_y, mon_w, mon_h);
+                    s.last_activity = now;
+                } else {
+                    *live = self.spawn(x, y, mon_x, mon_y, mon_w, mon_h);
+                }
+            }
+            OverlayCmd::Click {
+                x,
+                y,
+                mon_x,
+                mon_y,
+                mon_w,
+                mon_h,
+                button,
+            } => {
+                let rgb = match button {
+                    MouseButton::Left => [96, 175, 255],
+                    MouseButton::Right => [255, 176, 72],
+                    MouseButton::Middle => [160, 220, 120],
+                };
+                if live.is_none() {
+                    *live = self.spawn(x, y, mon_x, mon_y, mon_w, mon_h);
+                }
+                if let Some(s) = live.as_mut() {
+                    s.reposition(x, y, mon_x, mon_y, mon_w, mon_h);
+                    s.last_activity = now;
+                    s.click_started = Some(now);
+                    s.click_rgb = rgb;
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, rx: mpsc::Receiver<OverlayCmd>) {
+        let mut live: Option<LiveSurface> = None;
         loop {
-            if active.is_empty() {
+            if live.is_none() {
                 match rx.recv() {
-                    Ok(req) => {
-                        if let Some(r) = self.spawn_ripple(req) {
-                            active.push(r);
-                        }
-                    }
+                    Ok(cmd) => self.apply(&mut live, cmd),
                     Err(_) => break,
                 }
             } else {
-                while let Ok(req) = rx.try_recv() {
-                    if active.len() >= 6 {
-                        active.remove(0).destroy();
-                    }
-                    if let Some(r) = self.spawn_ripple(req) {
-                        active.push(r);
-                    }
+                while let Ok(cmd) = rx.try_recv() {
+                    self.apply(&mut live, cmd);
                 }
             }
 
-            let now = Instant::now();
-            let mut i = 0;
-            while i < active.len() {
-                let elapsed_ms = now.duration_since(active[i].started).as_secs_f32() * 1000.0;
-                let progress = elapsed_ms / DURATION_MS;
-                if progress >= 1.0 {
-                    active.remove(i).destroy();
-                } else {
-                    active[i].draw(progress);
-                    i += 1;
-                }
+            if let Some(s) = live.as_mut()
+                && !s.draw(Instant::now())
+                && let Some(old) = live.take()
+            {
+                old.destroy();
             }
 
             let _ = self.conn.flush();
             let _ = self.queue.dispatch_pending(&mut self.state);
 
-            if !active.is_empty() {
+            if live.is_some() {
                 std::thread::sleep(Duration::from_millis(FRAME_MS));
             }
         }
 
-        for r in active {
-            r.destroy();
+        if let Some(old) = live.take() {
+            old.destroy();
         }
         let _ = self.conn.flush();
     }
 }
 
 fn create_shm_file(size: usize) -> Option<(File, MmapMut)> {
-    let name = std::ffi::CString::new("hyprcue-ripple-shm").ok()?;
+    let name = std::ffi::CString::new("hyprcue-cursor-shm").ok()?;
     let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if raw < 0 {
         return None;
@@ -390,111 +500,119 @@ fn create_shm_file(size: usize) -> Option<(File, MmapMut)> {
     Some((file, mmap))
 }
 
-/// Renders an antialiased expanding click ring + subtle center flash into premultiplied ARGB8888.
-fn render_ripple_frame(
+#[allow(clippy::too_many_arguments)]
+fn render_agent_cursor(
     buf: &mut [u8],
     size: u32,
     cx: f32,
     cy: f32,
-    t: f32,
-    rgb: [u8; 3],
+    angle: f32,
+    scale: f32,
+    alpha: f32,
+    click_t: Option<f32>,
+    click_rgb: [u8; 3],
 ) {
     buf.fill(0);
 
-    let t = t.clamp(0.0, 1.0);
-    // Cubic ease-out for expansion
-    let ease = 1.0 - (1.0 - t).powi(3);
-    let radius = 4.5 + ease * 27.5;
-    let half_stroke = 1.35 - 0.55 * t;
-    let fade_in = (t / 0.10).min(1.0);
-    let fade_out = (1.0 - t).powf(1.55);
-    let ring_alpha_max = fade_in * fade_out * 0.88;
-
-    // Brief center dot flash for first 45% of animation
-    let dot_t = (t / 0.45).min(1.0);
-    let dot_radius = 4.2 * (1.0 - 0.45 * dot_t);
-    let dot_alpha_max = if t < 0.45 {
-        (1.0 - dot_t).powi(2) * 0.55
+    // Optional soft ring around agent cursor tip during its click animation.
+    let (ring_radius, ring_half, ring_alpha_max) = if let Some(ct) = click_t {
+        let ease = 1.0 - (1.0 - ct).powi(3);
+        let r = 5.0 + ease * 24.0;
+        let hs = 1.3 - 0.45 * ct;
+        let a = (ct / 0.10).min(1.0) * (1.0 - ct).powf(1.5) * 0.85 * alpha;
+        (r, hs, a)
     } else {
-        0.0
+        (0.0, 0.0, 0.0)
     };
 
-    // Left-tilt click arrow: snaps -28 deg CCW on press, springs back to 0 deg.
-    let angle = -0.49_f32 * (1.0 - t).powi(2) * (t * 4.2).clamp(0.85, 1.0);
-    let (sin_a, cos_a) = (-angle).sin_cos(); // inverse rotation maps screen -> arrow-local
-    let arrow_alpha = (t / 0.08).min(1.0) * (1.0 - t).powf(1.25) * 0.96;
-
-    // Classic pointer triangle in local coords with tip at (0, 0).
+    // Classic sharp pointer polygon with tip anchored at (0, 0).
     let p0 = (0.0_f32, 0.0_f32);
-    let p1 = (0.0_f32, 18.0_f32);
-    let p2 = (5.2_f32, 13.8_f32);
-    let p3 = (12.8_f32, 13.8_f32);
+    let p1 = (0.0_f32, 23.0_f32);
+    let p2 = (6.2_f32, 17.6_f32);
+    let p3 = (15.8_f32, 17.6_f32);
 
-    let cr = rgb[0] as f32;
-    let cg = rgb[1] as f32;
-    let cb = rgb[2] as f32;
+    let (sin_a, cos_a) = (-angle).sin_cos();
+    let inv_scale = 1.0 / scale.max(0.2);
+
+    let cr = click_rgb[0] as f32;
+    let cg = click_rgb[1] as f32;
+    let cb = click_rgb[2] as f32;
+
+    // Distinct agent cursor tint (subtle cyan/violet accent outline)
+    let border_r = 38.0_f32;
+    let border_g = 110.0_f32;
+    let border_b = 255.0_f32;
 
     for y in 0..size {
         let dy = y as f32 + 0.5 - cy;
         let row_off = (y * size * 4) as usize;
         for x in 0..size {
             let dx = x as f32 + 0.5 - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
+            let mut out_r = 0.0_f32;
+            let mut out_g = 0.0_f32;
+            let mut out_b = 0.0_f32;
+            let mut out_a = 0.0_f32;
 
-            // Main colored ring with 1.1px AA feather
-            let ring_dist = (dist - radius).abs();
-            let ring_cov = ((half_stroke + 0.7 - ring_dist) / 1.1).clamp(0.0, 1.0);
-            let ring_a = ring_cov * ring_alpha_max;
+            // Click pulse ring on agent cursor
+            if ring_alpha_max > 0.002 {
+                let dist = (dx * dx + dy * dy).sqrt();
+                let ring_dist = (dist - ring_radius).abs();
+                let cov = ((ring_half + 0.7 - ring_dist) / 1.1).clamp(0.0, 1.0);
+                let a = cov * ring_alpha_max;
+                if a > 0.001 {
+                    out_r = cr * a;
+                    out_g = cg * a;
+                    out_b = cb * a;
+                    out_a = a;
+                }
+            }
 
-            // Subtle dark halo behind ring so it stays visible on bright white backgrounds
-            let halo_cov = ((half_stroke + 1.8 - ring_dist) / 1.4).clamp(0.0, 1.0);
-            let halo_a = halo_cov * ring_alpha_max * 0.30;
+            // Agent cursor arrow with inverse rotation & scale around tip (0,0)
+            if dx.abs() < 34.0 && dy.abs() < 34.0 {
+                // Soft drop shadow offset
+                let sdx = dx - 1.5;
+                let sdy = dy - 2.2;
+                let slx = (sdx * cos_a - sdy * sin_a) * inv_scale;
+                let sly = (sdx * sin_a + sdy * cos_a) * inv_scale;
+                let ssd = arrow_sdf(slx, sly, p0, p1, p2, p3);
+                let shadow_a = ((2.4 - ssd) / 2.8).clamp(0.0, 1.0) * 0.34 * alpha;
+                if shadow_a > 0.001 {
+                    let inv = 1.0 - shadow_a;
+                    out_r *= inv;
+                    out_g *= inv;
+                    out_b *= inv;
+                    out_a = shadow_a + out_a * inv;
+                }
 
-            // Center dot
-            let dot_cov = if dot_alpha_max > 0.001 {
-                ((dot_radius + 0.6 - dist) / 1.1).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let dot_a = dot_cov * dot_alpha_max;
-
-            // Composite: colored ring+dot over dark halo (premultiplied alpha)
-            let fg_a = (ring_a + dot_a * (1.0 - ring_a)).clamp(0.0, 1.0);
-            let mut out_a = (fg_a + halo_a * (1.0 - fg_a)).clamp(0.0, 1.0);
-            let mut out_r = cr * fg_a;
-            let mut out_g = cg * fg_a;
-            let mut out_b = cb * fg_a;
-
-            // Left-tilting cursor arrow overlay (premultiplied white with dark outline)
-            if arrow_alpha > 0.01 && dx.abs() < 26.0 && dy.abs() < 26.0 {
-                let lx = dx * cos_a - dy * sin_a;
-                let ly = dx * sin_a + dy * cos_a;
+                let lx = (dx * cos_a - dy * sin_a) * inv_scale;
+                let ly = (dx * sin_a + dy * cos_a) * inv_scale;
                 let sd = arrow_sdf(lx, ly, p0, p1, p2, p3);
-                let fill_cov = ((0.4 - sd) / 1.0).clamp(0.0, 1.0);
-                let outline_cov = ((1.6 - sd) / 1.0).clamp(0.0, 1.0);
-                let outline_a = outline_cov * arrow_alpha * 0.85;
-                let fill_a = fill_cov * arrow_alpha;
 
-                // Blend dark outline over ripple, then white fill over outline
-                let inv_o = 1.0 - outline_a;
-                out_r *= inv_o;
-                out_g *= inv_o;
-                out_b *= inv_o;
-                out_a = outline_a + out_a * inv_o;
+                // Colored agent outline so it's unmistakably separate from the user's cursor
+                let outer_a = ((1.9 - sd) / 1.0).clamp(0.0, 1.0) * alpha;
+                if outer_a > 0.001 {
+                    let inv = 1.0 - outer_a;
+                    out_r = border_r * outer_a + out_r * inv;
+                    out_g = border_g * outer_a + out_g * inv;
+                    out_b = border_b * outer_a + out_b * inv;
+                    out_a = outer_a + out_a * inv;
+                }
 
-                let inv_f = 1.0 - fill_a;
-                out_r = 255.0 * fill_a + out_r * inv_f;
-                out_g = 255.0 * fill_a + out_g * inv_f;
-                out_b = 255.0 * fill_a + out_b * inv_f;
-                out_a = fill_a + out_a * inv_f;
+                // Crisp white fill
+                let fill_a = ((0.2 - sd) / 0.9).clamp(0.0, 1.0) * alpha;
+                if fill_a > 0.001 {
+                    let inv = 1.0 - fill_a;
+                    out_r = 255.0 * fill_a + out_r * inv;
+                    out_g = 255.0 * fill_a + out_g * inv;
+                    out_b = 255.0 * fill_a + out_b * inv;
+                    out_a = fill_a + out_a * inv;
+                }
             }
 
             if out_a <= 0.002 {
                 continue;
             }
-
             let off = row_off + (x * 4) as usize;
-            // Wayland ARGB8888 on little-endian is [B, G, R, A]
             buf[off] = out_b.round().clamp(0.0, 255.0) as u8;
             buf[off + 1] = out_g.round().clamp(0.0, 255.0) as u8;
             buf[off + 2] = out_r.round().clamp(0.0, 255.0) as u8;
