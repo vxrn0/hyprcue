@@ -85,16 +85,107 @@ pub async fn query_json(cmd: &str) -> Result<Value> {
     serde_json::from_str(&raw).with_context(|| format!("parse Hyprland JSON for `{cmd}`"))
 }
 
+fn lua_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn translate_lua_dispatch(dispatcher: &str, args: &str) -> Option<String> {
+    if dispatcher.starts_with("hl.") {
+        return Some(if args.is_empty() {
+            dispatcher.to_string()
+        } else {
+            format!("{dispatcher}({args})")
+        });
+    }
+    match dispatcher {
+        "workspace" => Some(format!("hl.dsp.focus({{ workspace = {} }})", lua_str(args))),
+        "focuswindow" => Some(format!("hl.dsp.focus({{ window = {} }})", lua_str(args))),
+        "exec" => Some(format!("hl.dsp.exec_cmd({})", lua_str(args))),
+        "closewindow" => Some(format!("hl.dsp.window.close({{ window = {} }})", lua_str(args))),
+        "movecursor" => {
+            let mut it = args.split_whitespace();
+            let x: i32 = it.next()?.parse().ok()?;
+            let y: i32 = it.next()?.parse().ok()?;
+            Some(format!("hl.dsp.cursor.move({{ x = {x}, y = {y} }})"))
+        }
+        "movetoworkspacesilent" => {
+            let (ws, win) = args.split_once(',').unwrap_or((args, ""));
+            let target = if win.is_empty() {
+                String::new()
+            } else {
+                format!(", window = {}", lua_str(win.trim()))
+            };
+            Some(format!(
+                "hl.dsp.window.move({{ workspace = {}{target}, follow = false }})",
+                lua_str(ws.trim())
+            ))
+        }
+        "togglefloating" => {
+            let target = if args.is_empty() {
+                String::new()
+            } else {
+                format!(", window = {}", lua_str(args))
+            };
+            Some(format!("hl.dsp.window.float({{ action = \"toggle\"{target} }})"))
+        }
+        "fullscreen" => {
+            let mode = if args.trim() == "1" {
+                "maximized"
+            } else {
+                "fullscreen"
+            };
+            Some(format!(
+                "hl.dsp.window.fullscreen({{ mode = \"{mode}\", action = \"toggle\" }})"
+            ))
+        }
+        "togglespecialworkspace" => {
+            let name = if args.is_empty() { "special" } else { args };
+            Some(format!("hl.dsp.workspace.toggle_special({})", lua_str(name)))
+        }
+        _ => None,
+    }
+}
+
 pub async fn dispatch(dispatcher: &str, args: &str) -> Result<String> {
-    let cmd = if args.is_empty() {
+    let legacy_cmd = if args.is_empty() {
         format!("dispatch {dispatcher}")
     } else {
         format!("dispatch {dispatcher} {args}")
     };
-    let reply = raw_command(&cmd).await?;
+
+    // Hyprland 0.57+ with Lua config evaluates `dispatch <expr>` as `hl.dispatch(<expr>)`.
+    if let Some(lua_expr) = translate_lua_dispatch(dispatcher, args) {
+        let lua_cmd = format!("dispatch {lua_expr}");
+        let reply = raw_command(&lua_cmd).await?;
+        let trimmed = reply.trim();
+        if trimmed == "ok" || trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+        // On legacy Hyprland (<=0.56), fall back to legacy syntax if Lua expression is rejected.
+        let legacy_reply = raw_command(&legacy_cmd).await?;
+        let legacy_trimmed = legacy_reply.trim();
+        if legacy_trimmed == "ok" || legacy_trimmed.is_empty() {
+            return Ok(legacy_trimmed.to_string());
+        }
+        return Err(anyhow!("hypr dispatch `{lua_cmd}` failed: {trimmed}"));
+    }
+
+    let reply = raw_command(&legacy_cmd).await?;
     let trimmed = reply.trim();
     if trimmed != "ok" && !trimmed.is_empty() {
-        return Err(anyhow!("hypr dispatch `{cmd}` failed: {trimmed}"));
+        return Err(anyhow!("hypr dispatch `{legacy_cmd}` failed: {trimmed}"));
     }
     Ok(trimmed.to_string())
 }
