@@ -590,12 +590,12 @@ fn render_agent_cursor(
         (0.0, 0.0, 0.0)
     };
 
-    // Bibata-Modern-Classic size-24 inspired rounded silhouette with tip near (0, 0).
+    // Bibata-Modern-Classic size-25 rounded silhouette with tip near (0, 0).
     let p0 = (1.6_f32, 1.6_f32);
-    let p1 = (1.6_f32, 20.6_f32);
-    let p2 = (6.8_f32, 15.8_f32);
-    let p3 = (14.4_f32, 15.2_f32);
-    let corner_r = 2.0_f32;
+    let p1 = (1.6_f32, 23.6_f32);
+    let p2 = (7.6_f32, 18.0_f32);
+    let p3 = (16.4_f32, 17.3_f32);
+    let corner_r = 2.15_f32;
 
     let (sin_a, cos_a) = (-angle).sin_cos();
     let inv_scale = 1.0 / scale.max(0.2);
@@ -646,12 +646,12 @@ fn render_agent_cursor(
                 let ly = (dx * sin_a + dy * cos_a) * inv_scale;
                 let sd = arrow_sdf(lx, ly, p0, p1, p2, p3) - corner_r;
 
-                // Soft outer matugen gradient aura (primary -> tertiary diagonally)
-                let glow_t = ((lx + ly) / 28.0).clamp(0.0, 1.0);
+                // Strong outer matugen gradient aura (primary -> tertiary diagonally)
+                let glow_t = ((lx + ly) / 30.0).clamp(0.0, 1.0);
                 let gr = pr * (1.0 - glow_t) + sr * glow_t;
                 let gg = pg * (1.0 - glow_t) + sg * glow_t;
                 let gb = pb * (1.0 - glow_t) + sb * glow_t;
-                let glow_a = ((7.5 - sd) / 7.5).clamp(0.0, 1.0).powi(2) * 0.62 * alpha;
+                let glow_a = ((9.5 - sd) / 9.5).clamp(0.0, 1.0).powf(1.65) * 0.85 * alpha;
                 if glow_a > 0.001 {
                     let inv = 1.0 - glow_a;
                     out_r = gr * glow_a + out_r * inv;
@@ -660,8 +660,8 @@ fn render_agent_cursor(
                     out_a = glow_a + out_a * inv;
                 }
 
-                // Thin crisp matugen accent ring right outside the white border
-                let rim_a = ((2.25 - sd) / 0.8).clamp(0.0, 1.0) * 0.92 * alpha;
+                // Bold crisp matugen accent ring right outside the white border
+                let rim_a = ((3.15 - sd) / 0.75).clamp(0.0, 1.0) * alpha;
                 if rim_a > 0.001 {
                     let inv = 1.0 - rim_a;
                     out_r = gr * rim_a + out_r * inv;
